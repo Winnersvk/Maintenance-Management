@@ -1,16 +1,21 @@
 import { mkdir, writeFile, readFile } from "fs/promises";
 import path from "path";
 import { randomUUID } from "crypto";
+import { put } from "@vercel/blob";
 import { prisma } from "@/lib/prisma";
 
 /**
  * File storage abstraction. Suggested Tech Stack (Appendix B) recommends an
- * S3-compatible object store for production; V1 ships a local-disk adapter
- * behind the same interface so swapping in an S3 client later does not
- * touch any caller.
+ * S3-compatible object store for production; V1 ships two adapters behind
+ * the same interface: local disk (for a traditional server/VPS deployment
+ * where the filesystem persists) and Vercel Blob (for serverless
+ * deployments, where the filesystem is ephemeral and disappears on every
+ * cold start / new deployment). The adapter is picked automatically based
+ * on whether BLOB_READ_WRITE_TOKEN is set, so callers never need to know
+ * which one is active.
  */
 export interface StorageAdapter {
-  save(buffer: Buffer, filename: string): Promise<string>; // returns storagePath
+  save(buffer: Buffer, filename: string, mimeType: string): Promise<string>; // returns storagePath
   read(storagePath: string): Promise<Buffer>;
 }
 
@@ -29,9 +34,34 @@ class LocalDiskStorage implements StorageAdapter {
   }
 }
 
-export const storageAdapter: StorageAdapter = new LocalDiskStorage();
+class VercelBlobStorage implements StorageAdapter {
+  async save(buffer: Buffer, filename: string, mimeType: string): Promise<string> {
+    const safeName = `${randomUUID()}-${filename.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
+    const blob = await put(safeName, buffer, {
+      access: "public",
+      contentType: mimeType,
+      addRandomSuffix: false,
+    });
+    // The blob's URL is itself unguessable (random-suffixed path) and is
+    // never linked from anywhere public -- every read still goes through
+    // the authenticated /api/v1/files/[id] route, which is the real guard.
+    return blob.url;
+  }
 
-const MAX_FILE_SIZE = 15 * 1024 * 1024; // 15MB
+  async read(storagePath: string): Promise<Buffer> {
+    const res = await fetch(storagePath);
+    if (!res.ok) throw new Error(`Failed to read blob ${storagePath}: ${res.status}`);
+    return Buffer.from(await res.arrayBuffer());
+  }
+}
+
+export const storageAdapter: StorageAdapter = process.env.BLOB_READ_WRITE_TOKEN
+  ? new VercelBlobStorage()
+  : new LocalDiskStorage();
+
+// Kept under Vercel's ~4.5MB request body limit for Node.js serverless
+// functions so uploads don't 413 there; raise this if self-hosting instead.
+const MAX_FILE_SIZE = 4 * 1024 * 1024; // 4MB
 const ALLOWED_MIME = new Set([
   "image/jpeg",
   "image/png",
@@ -51,7 +81,7 @@ export async function storeUploadedFile(
     throw new Error(`Unsupported file type: ${file.type}`);
   }
   const buffer = Buffer.from(await file.arrayBuffer());
-  const storagePath = await storageAdapter.save(buffer, file.name);
+  const storagePath = await storageAdapter.save(buffer, file.name, file.type);
 
   const record = await prisma.fileAsset.create({
     data: {

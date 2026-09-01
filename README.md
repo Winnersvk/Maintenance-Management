@@ -15,8 +15,8 @@ split into per-category databases (spec section 2.1).
 | Frontend + Backend | Next.js 16 (App Router), TypeScript, Tailwind CSS |
 | Database | PostgreSQL via Prisma ORM |
 | Auth | Custom JWT session cookie + bcrypt password hashing |
-| File storage | Local disk behind a `StorageAdapter` interface (swap for S3 later) |
-| Background jobs | In-process poller (`instrumentation.ts`) reading queue tables — swap for BullMQ/Redis later without touching domain services |
+| File storage | `StorageAdapter` interface: local disk for a VPS, Vercel Blob for serverless (auto-selected by `BLOB_READ_WRITE_TOKEN`) |
+| Background jobs | Local disk / VPS: in-process poller (`instrumentation.ts`). Vercel: a Cron Job (`vercel.json`) hitting `/api/v1/internal/cron` instead, since serverless functions can't sustain a `setInterval` between invocations |
 | LINE Messaging | Adapter interface; falls back to a console no-op adapter when no channel token is configured |
 
 The Appendix B tech stack in the spec is a recommendation, not a mandate;
@@ -42,6 +42,37 @@ Default seeded accounts (password `Passw0rd!` for all):
 | technician@example.com | TECHNICIAN |
 | production@example.com | PRODUCTION |
 | vehicleadmin@example.com | VEHICLE_ADMIN |
+
+## Deploying to Vercel (mc.winnersign.com)
+
+1. **Database:** create a [Neon](https://neon.tech) Postgres project (directly,
+   or via the Neon integration in the Vercel dashboard under
+   Storage → Browse Marketplace). Grab both connection strings it gives you:
+   the **pooled** one → `DATABASE_URL`, the **direct/unpooled** one → `DIRECT_URL`.
+2. **Blob storage:** in the Vercel dashboard, Storage → Create → Blob. Attaching
+   it to the project auto-injects `BLOB_READ_WRITE_TOKEN`.
+3. **Env vars** (Project Settings → Environment Variables):
+   `DATABASE_URL`, `DIRECT_URL`, `JWT_SECRET` (long random string),
+   `APP_URL=https://mc.winnersign.com`, `CRON_SECRET` (long random string —
+   also required so `vercel.json`'s cron job can authenticate),
+   `LINE_CHANNEL_ACCESS_TOKEN`/`LINE_CHANNEL_SECRET` (optional).
+4. **Deploy**, then run once against the new database from your machine (or
+   any shell with the Vercel env vars pulled down):
+   ```bash
+   vercel env pull .env.production.local
+   npx dotenv -e .env.production.local -- npx prisma migrate deploy
+   npx dotenv -e .env.production.local -- npx tsx prisma/seed.ts
+   ```
+5. **Domain:** in Vercel, Project Settings → Domains → add `mc.winnersign.com`.
+   Vercel gives you a CNAME target (the same pattern as `pctracker.winnersign.com`
+   → `cname.vercel-dns.com`) — add that as a CNAME record for the `mc` host in
+   the DNS zone for winnersign.com (DirectAdmin → DNS Management), not in the
+   hosting account's file manager. Propagation is usually minutes.
+
+Vercel Hobby plan cron jobs run at most once a day; the `*/15 * * * *`
+schedule in `vercel.json` needs a Pro plan to run at that cadence. On Hobby,
+LINE delivery and PM/vehicle-document reminders will still work, just once
+daily instead of every 15 minutes.
 
 Run `npm test` for the Vitest suite (PM due-date calculation, downtime
 duration calculation, RBAC matrix integrity, repair state machine,
@@ -109,9 +140,12 @@ accident:
   LINE because files are stored behind auth, not on a public host; wiring
   this up needs either a signed public URL scheme or a media proxy.
 - **Background worker** is an in-process interval poller
-  (`instrumentation.ts`), not Redis/BullMQ — correct for a single-instance
-  deployment, but must be swapped before running more than one app
-  instance (otherwise every instance double-processes the queue).
+  (`instrumentation.ts`) on a VPS deployment, or a Vercel Cron Job hitting
+  `/api/v1/internal/cron` on Vercel — neither is Redis/BullMQ. The VPS
+  variant is correct for a single-instance deployment only and must be
+  swapped before running more than one app instance (otherwise every
+  instance double-processes the queue); the Vercel Cron variant doesn't
+  have that problem since only Vercel itself triggers it.
 - **`maintenance_tasks`** (spec 13's per-occurrence PM task entity) is
   folded into computing "next due" directly on `MaintenancePlan` plus a
   `MaintenanceRecord` per completion, instead of materializing a row per

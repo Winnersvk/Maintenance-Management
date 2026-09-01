@@ -9,6 +9,11 @@
 export async function register() {
   if (process.env.NEXT_RUNTIME !== "nodejs") return;
   if (process.env.DISABLE_BACKGROUND_WORKER === "true") return;
+  // On Vercel (serverless) a function only stays alive for the duration of
+  // one invocation, so a persistent setInterval never gets to fire -- the
+  // Vercel Cron Job hitting /api/v1/internal/cron (see vercel.json) is the
+  // worker there instead.
+  if (process.env.VERCEL) return;
 
   const { deliverPendingLineNotifications } = await import("@/server/notifications/notificationService");
   const { scanDueReminders } = await import("@/server/services/reminderScanService");

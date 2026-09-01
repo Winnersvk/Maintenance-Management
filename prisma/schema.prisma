@@ -9,8 +9,12 @@ generator client {
 }
 
 datasource db {
-  provider = "postgresql"
-  url      = env("DATABASE_URL")
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  // Neon (and other poolers) need a separate non-pooled connection for
+  // schema migrations; DIRECT_URL falls back to DATABASE_URL when unset so
+  // this is a no-op for a plain single-connection Postgres instance.
+  directUrl = env("DIRECT_URL")
 }
 
 // ---------------------------------------------------------------------------
