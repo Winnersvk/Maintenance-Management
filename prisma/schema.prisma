@@ -1,0 +1,859 @@
+// Maintenance System - Logical Data Model
+// Source of truth: Maintenance System Master Specification v1.0, Section 13.
+// Naming follows the spec's logical entity list; a handful of entities are merged
+// or simplified for V1 where the spec explicitly marks them as future/optional
+// (see README.md "Scope & Simplifications for V1").
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Users, Roles & Permissions (Section 3)
+// ---------------------------------------------------------------------------
+
+model User {
+  id           String   @id @default(uuid())
+  email        String   @unique
+  passwordHash String   @map("password_hash")
+  name         String
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  userRoles                   UserRole[]
+  assetScopes                 UserAssetScope[]
+  responsibleFor              Asset[]             @relation("AssetResponsibleUser")
+  driverFor                   VehicleDetail[]     @relation("VehicleAssignedDriver")
+  reportedRepairs             RepairJob[]         @relation("RepairReportedBy")
+  assignedRepairs             RepairJob[]         @relation("RepairAssignedTo")
+  repairHistory               RepairHistory[]
+  repairAttachments           RepairAttachment[]
+  maintenanceRecordsPerformed MaintenanceRecord[] @relation("MaintenancePerformedBy")
+  maintenancePlansAssigned    MaintenancePlan[]   @relation("MaintenanceAssignedUser")
+  meterReadings               MeterReading[]
+  notifications               Notification[]
+  auditLogs                   AuditLog[]
+  filesUploaded               FileAsset[]
+
+  @@map("users")
+}
+
+model Role {
+  id          String  @id @default(uuid())
+  code        String  @unique // SUPER_ADMIN, MANAGEMENT, MAINTENANCE_MANAGER, TECHNICIAN, PRODUCTION, VEHICLE_ADMIN, DRIVER, VIEWER
+  name        String
+  description String?
+
+  rolePermissions RolePermission[]
+  userRoles       UserRole[]
+
+  @@map("roles")
+}
+
+model Permission {
+  id          String  @id @default(uuid())
+  code        String  @unique // e.g. asset.view, repair.create
+  description String?
+
+  rolePermissions RolePermission[]
+
+  @@map("permissions")
+}
+
+model RolePermission {
+  roleId       String @map("role_id")
+  permissionId String @map("permission_id")
+
+  role       Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+  @@map("role_permissions")
+}
+
+model UserRole {
+  userId String @map("user_id")
+  roleId String @map("role_id")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role Role @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@id([userId, roleId])
+  @@map("user_roles")
+}
+
+enum AssetScopeType {
+  ALL
+  CATEGORY
+  DEPARTMENT
+  LOCATION
+  ASSET
+}
+
+model UserAssetScope {
+  id         String         @id @default(uuid())
+  userId     String         @map("user_id")
+  scopeType  AssetScopeType @map("scope_type")
+  scopeValue String?        @map("scope_value") // category code / department id / location id / asset id; null when scopeType = ALL
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_asset_scopes")
+}
+
+// ---------------------------------------------------------------------------
+// Org structure
+// ---------------------------------------------------------------------------
+
+model Department {
+  id   String @id @default(uuid())
+  name String @unique
+
+  assets Asset[]
+
+  @@map("departments")
+}
+
+model Location {
+  id   String @id @default(uuid())
+  name String @unique
+
+  assets Asset[]
+
+  @@map("locations")
+}
+
+// ---------------------------------------------------------------------------
+// Asset Master & QR Code (Section 4)
+// ---------------------------------------------------------------------------
+
+enum AssetStatus {
+  ACTIVE
+  UNDER_REPAIR
+  DECOMMISSIONED
+}
+
+enum OperationalStatus {
+  RUNNING
+  IDLE
+  FAULT
+  OFFLINE
+}
+
+enum Criticality {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+model AssetCategory {
+  id     String @id @default(uuid())
+  code   String @unique // PRN, MAC, CAR, MCY, EQP, ...
+  name   String
+  prefix String // used by the asset code generator, e.g. "PRN"
+
+  // Spec 6.1: which categories require Completion Evidence before a repair
+  // can be marked COMPLETED, and which fields on the repair job are mandatory.
+  completionEvidenceRequired Boolean  @default(false) @map("completion_evidence_required")
+  requiredCompletionFields  String[] @default([]) @map("required_completion_fields") // subset of: root_cause, solution, test_result, parts_used
+
+  assets               Asset[]
+  maintenanceTemplates MaintenanceTemplate[]
+  notificationRules    NotificationRule[]
+  lineGroups           LineGroup[]
+
+  @@map("asset_categories")
+}
+
+model Asset {
+  id                String            @id @default(uuid())
+  assetCode         String            @unique @map("asset_code")
+  assetName         String            @map("asset_name")
+  categoryId        String            @map("category_id")
+  brand             String?
+  model             String?
+  serialNumber      String?           @map("serial_number")
+  purchaseDate      DateTime?         @map("purchase_date")
+  purchasePrice     Decimal?          @map("purchase_price") @db.Decimal(14, 2)
+  supplierId        String?           @map("supplier_id")
+  warrantyExpiry    DateTime?         @map("warranty_expiry")
+  locationId        String?           @map("location_id")
+  departmentId      String?           @map("department_id")
+  responsibleUserId String?           @map("responsible_user_id")
+  assetStatus       AssetStatus       @default(ACTIVE) @map("asset_status")
+  operationalStatus OperationalStatus @default(RUNNING) @map("operational_status")
+  criticality       Criticality       @default(MEDIUM)
+  qrCode            String?           @unique @map("qr_code")
+  notes             String?
+
+  externalId     String? @map("external_id")
+  externalSource String? @map("external_source")
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  createdBy  String?   @map("created_by")
+  updatedAt  DateTime  @updatedAt @map("updated_at")
+  updatedBy  String?   @map("updated_by")
+  archivedAt DateTime? @map("archived_at")
+
+  category        AssetCategory @relation(fields: [categoryId], references: [id])
+  supplier        Supplier?     @relation(fields: [supplierId], references: [id])
+  location        Location?     @relation(fields: [locationId], references: [id])
+  department      Department?   @relation(fields: [departmentId], references: [id])
+  responsibleUser User?         @relation("AssetResponsibleUser", fields: [responsibleUserId], references: [id])
+
+  vehicleDetail      VehicleDetail?
+  vehicleDocuments   VehicleDocument[]
+  meterReadings      MeterReading[]
+  repairJobs         RepairJob[]
+  maintenancePlans   MaintenancePlan[]
+  downtimeRecords    DowntimeRecord[]
+  customValues       AssetCustomValue[]
+  maintenanceRecords MaintenanceRecord[]
+
+  @@index([categoryId])
+  @@index([assetStatus])
+  @@map("assets")
+}
+
+model AssetCustomField {
+  id         String @id @default(uuid())
+  categoryId String @map("category_id")
+  fieldKey   String @map("field_key")
+  label      String
+  fieldType  String @default("text") @map("field_type") // text, number, date, boolean
+
+  values AssetCustomValue[]
+
+  @@unique([categoryId, fieldKey])
+  @@map("asset_custom_fields")
+}
+
+model AssetCustomValue {
+  id      String @id @default(uuid())
+  assetId String @map("asset_id")
+  fieldId String @map("field_id")
+  value   String
+
+  asset Asset            @relation(fields: [assetId], references: [id], onDelete: Cascade)
+  field AssetCustomField @relation(fields: [fieldId], references: [id], onDelete: Cascade)
+
+  @@unique([assetId, fieldId])
+  @@map("asset_custom_values")
+}
+
+// ---------------------------------------------------------------------------
+// Vehicle Management (Section 9)
+// ---------------------------------------------------------------------------
+
+model VehicleDetail {
+  id               String  @id @default(uuid())
+  assetId          String  @unique @map("asset_id")
+  licensePlate     String? @map("license_plate")
+  province         String?
+  vehicleYear      Int?    @map("vehicle_year")
+  vin              String?
+  engineNumber     String? @map("engine_number")
+  fuelType         String? @map("fuel_type")
+  currentMileage   Int     @default(0) @map("current_mileage")
+  assignedDriverId String? @map("assigned_driver_id")
+
+  asset          Asset @relation(fields: [assetId], references: [id], onDelete: Cascade)
+  assignedDriver User? @relation("VehicleAssignedDriver", fields: [assignedDriverId], references: [id])
+
+  @@map("vehicle_details")
+}
+
+enum VehicleDocumentType {
+  INSURANCE
+  COMPULSORY_INSURANCE
+  VEHICLE_TAX
+  REGISTRATION
+  INSPECTION
+  OTHER
+}
+
+model VehicleDocument {
+  id             String              @id @default(uuid())
+  assetId        String              @map("asset_id")
+  documentType   VehicleDocumentType @map("document_type")
+  documentNumber String?             @map("document_number")
+  issueDate      DateTime?           @map("issue_date")
+  expiryDate     DateTime            @map("expiry_date")
+  reminderDays   Int[]               @default([60, 30, 14, 7, 1]) @map("reminder_days")
+  fileId         String?             @map("file_id")
+  notes          String?
+  createdAt      DateTime            @default(now()) @map("created_at")
+
+  asset Asset      @relation(fields: [assetId], references: [id], onDelete: Cascade)
+  file  FileAsset? @relation(fields: [fileId], references: [id])
+
+  @@index([expiryDate])
+  @@map("vehicle_documents")
+}
+
+enum MeterType {
+  MILEAGE
+  OPERATING_HOURS
+  USAGE_COUNTER
+}
+
+model MeterReading {
+  id         String    @id @default(uuid())
+  assetId    String    @map("asset_id")
+  meterType  MeterType @map("meter_type")
+  value      Decimal   @db.Decimal(14, 2)
+  recordedAt DateTime  @default(now()) @map("recorded_at")
+  recordedBy String?   @map("recorded_by")
+  notes      String?
+
+  asset          Asset @relation(fields: [assetId], references: [id], onDelete: Cascade)
+  recordedByUser User? @relation(fields: [recordedBy], references: [id])
+
+  @@index([assetId, meterType])
+  @@map("meter_readings")
+}
+
+// ---------------------------------------------------------------------------
+// Repair Management (Section 5) & Photo/Evidence (Section 6)
+// ---------------------------------------------------------------------------
+
+enum RepairPriority {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum RepairStatus {
+  REPORTED
+  ASSIGNED
+  INSPECTION
+  WAITING_APPROVAL
+  WAITING_PARTS
+  WAITING_VENDOR
+  ON_HOLD
+  REPAIRING
+  TESTING
+  COMPLETED
+  REOPENED
+  CANCELLED
+}
+
+model RepairJob {
+  id           String @id @default(uuid())
+  repairNumber String @unique @map("repair_number")
+  assetId      String @map("asset_id")
+
+  reportedById       String?  @map("reported_by")
+  reportedAt         DateTime @default(now()) @map("reported_at")
+  problemTitle       String   @map("problem_title")
+  problemDescription String?  @map("problem_description")
+
+  priority RepairPriority @default(MEDIUM)
+  severity String?
+
+  assignedToId String? @map("assigned_to")
+  assignedTeam String? @map("assigned_team")
+
+  repairStatus RepairStatus @default(REPORTED) @map("repair_status")
+  startedAt    DateTime?    @map("started_at")
+  completedAt  DateTime?    @map("completed_at")
+
+  downtimeStart   DateTime? @map("downtime_start")
+  downtimeEnd     DateTime? @map("downtime_end")
+  downtimeMinutes Int?      @map("downtime_minutes")
+
+  diagnosis      String?
+  rootCause      String? @map("root_cause")
+  solution       String?
+  completionNote String? @map("completion_note")
+
+  laborCost  Decimal @default(0) @map("labor_cost") @db.Decimal(14, 2)
+  partsCost  Decimal @default(0) @map("parts_cost") @db.Decimal(14, 2)
+  vendorCost Decimal @default(0) @map("vendor_cost") @db.Decimal(14, 2)
+  otherCost  Decimal @default(0) @map("other_cost") @db.Decimal(14, 2)
+  totalCost  Decimal @default(0) @map("total_cost") @db.Decimal(14, 2)
+
+  vendorId       String? @map("vendor_id")
+  externalId     String? @map("external_id")
+  externalSource String? @map("external_source")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  asset      Asset     @relation(fields: [assetId], references: [id])
+  reportedBy User?     @relation("RepairReportedBy", fields: [reportedById], references: [id])
+  assignedTo User?     @relation("RepairAssignedTo", fields: [assignedToId], references: [id])
+  vendor     Supplier? @relation(fields: [vendorId], references: [id])
+
+  history         RepairHistory[]
+  attachments     RepairAttachment[]
+  parts           RepairPart[]
+  downtimeRecords DowntimeRecord[]
+
+  @@index([assetId])
+  @@index([repairStatus])
+  @@index([reportedAt])
+  @@map("repair_jobs")
+}
+
+model RepairHistory {
+  id        String        @id @default(uuid())
+  repairId  String        @map("repair_id")
+  oldStatus RepairStatus? @map("old_status")
+  newStatus RepairStatus  @map("new_status")
+  userId    String?       @map("user_id")
+  comment   String?
+  createdAt DateTime      @default(now()) @map("created_at")
+
+  repair RepairJob @relation(fields: [repairId], references: [id], onDelete: Cascade)
+  user   User?     @relation(fields: [userId], references: [id])
+
+  @@index([repairId])
+  @@map("repair_history")
+}
+
+enum AttachmentType {
+  PROBLEM
+  INSPECTION
+  DAMAGED_PART
+  REPAIR_PROCESS
+  REPLACED_PART
+  TEST_RESULT
+  COMPLETION
+  OTHER
+}
+
+model RepairAttachment {
+  id             String         @id @default(uuid())
+  repairId       String         @map("repair_id")
+  attachmentType AttachmentType @map("attachment_type")
+  fileId         String         @map("file_id")
+  uploadedById   String?        @map("uploaded_by")
+  createdAt      DateTime       @default(now()) @map("created_at")
+
+  repair     RepairJob @relation(fields: [repairId], references: [id], onDelete: Cascade)
+  file       FileAsset @relation(fields: [fileId], references: [id])
+  uploadedBy User?     @relation(fields: [uploadedById], references: [id])
+
+  @@index([repairId, attachmentType])
+  @@map("repair_attachments")
+}
+
+model RepairPart {
+  id        String  @id @default(uuid())
+  repairId  String  @map("repair_id")
+  partId    String  @map("part_id")
+  quantity  Decimal @db.Decimal(12, 2)
+  unitCost  Decimal @map("unit_cost") @db.Decimal(14, 2)
+  totalCost Decimal @map("total_cost") @db.Decimal(14, 2)
+
+  repair RepairJob @relation(fields: [repairId], references: [id], onDelete: Cascade)
+  part   Part      @relation(fields: [partId], references: [id])
+
+  @@map("repair_parts")
+}
+
+// ---------------------------------------------------------------------------
+// Preventive Maintenance (Section 7)
+// ---------------------------------------------------------------------------
+
+enum PMTriggerType {
+  DATE
+  CALENDAR_INTERVAL
+  MILEAGE
+  OPERATING_HOURS
+  USAGE_COUNTER
+  MACHINE_CYCLE
+}
+
+model MaintenanceTemplate {
+  id             String  @id @default(uuid())
+  name           String
+  categoryId     String? @map("category_id")
+  checklistItems Json    @map("checklist_items") // [{name, description}]
+
+  category AssetCategory?    @relation(fields: [categoryId], references: [id])
+  plans    MaintenancePlan[]
+
+  @@map("maintenance_templates")
+}
+
+model MaintenancePlan {
+  id         String  @id @default(uuid())
+  name       String
+  assetId    String  @map("asset_id")
+  templateId String? @map("template_id")
+
+  triggerType   PMTriggerType @map("trigger_type")
+  intervalValue Decimal?      @map("interval_value") @db.Decimal(12, 2)
+  intervalUnit  String?       @map("interval_unit") // DAY, WEEK, MONTH, YEAR, KM, HOUR, COUNT
+
+  lastCompletedAt DateTime? @map("last_completed_at")
+  nextDueAt       DateTime? @map("next_due_at")
+  lastMeterValue  Decimal?  @map("last_meter_value") @db.Decimal(14, 2)
+  nextMeterValue  Decimal?  @map("next_meter_value") @db.Decimal(14, 2)
+
+  assignedTeam       String? @map("assigned_team")
+  assignedUserId     String? @map("assigned_user")
+  checklistRequired  Boolean @default(true) @map("checklist_required")
+  approvalRequired   Boolean @default(false) @map("approval_required")
+  active             Boolean @default(true)
+  reminderDaysBefore Int[]   @default([7, 3, 1]) @map("reminder_days_before")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  asset        Asset                @relation(fields: [assetId], references: [id], onDelete: Cascade)
+  template     MaintenanceTemplate? @relation(fields: [templateId], references: [id])
+  assignedUser User?                @relation("MaintenanceAssignedUser", fields: [assignedUserId], references: [id])
+  records      MaintenanceRecord[]
+
+  @@index([assetId])
+  @@index([nextDueAt])
+  @@map("maintenance_plans")
+}
+
+enum MaintenanceRecordStatus {
+  PASS
+  FAIL
+  PARTIAL
+}
+
+model MaintenanceRecord {
+  id                     String                  @id @default(uuid())
+  planId                 String                  @map("plan_id")
+  assetId                String                  @map("asset_id")
+  performedById          String?                 @map("performed_by")
+  performedAt            DateTime                @default(now()) @map("performed_at")
+  status                 MaintenanceRecordStatus @default(PASS)
+  meterValueAtCompletion Decimal?                @map("meter_value_at_completion") @db.Decimal(14, 2)
+  notes                  String?
+  createdAt              DateTime                @default(now()) @map("created_at")
+
+  plan        MaintenancePlan         @relation(fields: [planId], references: [id])
+  asset       Asset                   @relation(fields: [assetId], references: [id])
+  performedBy User?                   @relation("MaintenancePerformedBy", fields: [performedById], references: [id])
+  items       MaintenanceRecordItem[]
+  parts       MaintenancePart[]
+
+  @@index([planId])
+  @@index([assetId])
+  @@map("maintenance_records")
+}
+
+enum ChecklistResult {
+  PASS
+  FAIL
+  NA
+}
+
+model MaintenanceRecordItem {
+  id          String          @id @default(uuid())
+  recordId    String          @map("record_id")
+  itemName    String          @map("item_name")
+  result      ChecklistResult
+  note        String?
+  photoFileId String?         @map("photo_file_id")
+
+  record MaintenanceRecord @relation(fields: [recordId], references: [id], onDelete: Cascade)
+  photo  FileAsset?        @relation(fields: [photoFileId], references: [id])
+
+  @@map("maintenance_record_items")
+}
+
+model MaintenancePart {
+  id        String  @id @default(uuid())
+  recordId  String  @map("record_id")
+  partId    String  @map("part_id")
+  quantity  Decimal @db.Decimal(12, 2)
+  unitCost  Decimal @map("unit_cost") @db.Decimal(14, 2)
+  totalCost Decimal @map("total_cost") @db.Decimal(14, 2)
+
+  record MaintenanceRecord @relation(fields: [recordId], references: [id], onDelete: Cascade)
+  part   Part              @relation(fields: [partId], references: [id])
+
+  @@map("maintenance_parts")
+}
+
+// ---------------------------------------------------------------------------
+// Downtime Management (Section 8)
+// ---------------------------------------------------------------------------
+
+enum DowntimeType {
+  BREAKDOWN
+  MAINTENANCE
+  SETUP
+  MATERIAL
+  OPERATOR
+  QUALITY
+  POWER
+  NETWORK
+  OTHER
+}
+
+enum DowntimeSource {
+  MANUAL
+  REPAIR
+  MACHINE
+  WINFLOW
+  API
+}
+
+model DowntimeRecord {
+  id              String         @id @default(uuid())
+  assetId         String         @map("asset_id")
+  repairId        String?        @map("repair_id")
+  downtimeType    DowntimeType   @map("downtime_type")
+  startTime       DateTime       @map("start_time")
+  endTime         DateTime?      @map("end_time")
+  durationMinutes Int?           @map("duration_minutes")
+  source          DowntimeSource @default(MANUAL)
+  reason          String?
+  notes           String?
+  externalEventId String?        @unique @map("external_event_id")
+  createdAt       DateTime       @default(now()) @map("created_at")
+
+  asset  Asset      @relation(fields: [assetId], references: [id])
+  repair RepairJob? @relation(fields: [repairId], references: [id])
+
+  @@index([assetId])
+  @@index([startTime])
+  @@map("downtime_records")
+}
+
+// ---------------------------------------------------------------------------
+// Parts, Vendors & Cost (Section 10)
+// ---------------------------------------------------------------------------
+
+model Part {
+  id           String  @id @default(uuid())
+  partCode     String  @unique @map("part_code")
+  partName     String  @map("part_name")
+  brand        String?
+  model        String?
+  unit         String  @default("pcs")
+  unitCost     Decimal @default(0) @map("unit_cost") @db.Decimal(14, 2)
+  currentStock Decimal @default(0) @map("current_stock") @db.Decimal(12, 2)
+  minimumStock Decimal @default(0) @map("minimum_stock") @db.Decimal(12, 2)
+  location     String?
+
+  repairUsages      RepairPart[]
+  maintenanceUsages MaintenancePart[]
+
+  @@map("parts")
+}
+
+model Supplier {
+  id              String  @id @default(uuid())
+  supplierCode    String  @unique @map("supplier_code")
+  supplierName    String  @map("supplier_name")
+  contactPerson   String? @map("contact_person")
+  phone           String?
+  email           String?
+  serviceCategory String? @map("service_category")
+
+  assets     Asset[]
+  repairJobs RepairJob[]
+
+  @@map("suppliers")
+}
+
+// ---------------------------------------------------------------------------
+// Notification Center & LINE Bot (Section 11)
+// ---------------------------------------------------------------------------
+
+enum NotificationChannel {
+  IN_APP
+  LINE
+  EMAIL
+  WEBHOOK
+}
+
+enum NotificationEventType {
+  REPAIR_REPORTED
+  REPAIR_ASSIGNED
+  REPAIR_CRITICAL
+  REPAIR_WAITING_PARTS
+  REPAIR_COMPLETED
+  PM_DUE
+  PM_OVERDUE
+  PM_COMPLETED
+  VEHICLE_INSURANCE_EXPIRING
+  VEHICLE_TAX_EXPIRING
+  VEHICLE_COMPULSORY_INSURANCE_EXPIRING
+  WARRANTY_EXPIRING
+  PART_LOW_STOCK
+}
+
+model NotificationRule {
+  id              String                @id @default(uuid())
+  eventType       NotificationEventType @map("event_type")
+  assetCategoryId String?               @map("asset_category")
+  priority        RepairPriority?
+  channel         NotificationChannel
+  recipientType   String                @map("recipient_type") // ROLE | USER | LINE_GROUP
+  recipientId     String                @map("recipient_id")
+  advanceDays     Int?                  @map("advance_days")
+  enabled         Boolean               @default(true)
+
+  assetCategory AssetCategory? @relation(fields: [assetCategoryId], references: [id])
+
+  @@map("notification_rules")
+}
+
+model Notification {
+  id                String                @id @default(uuid())
+  eventType         NotificationEventType @map("event_type")
+  title             String
+  body              String
+  recipientUserId   String?               @map("recipient_user_id")
+  channel           NotificationChannel   @default(IN_APP)
+  relatedEntityType String?               @map("related_entity_type")
+  relatedEntityId   String?               @map("related_entity_id")
+  readAt            DateTime?             @map("read_at")
+  createdAt         DateTime              @default(now()) @map("created_at")
+
+  recipient User?             @relation(fields: [recipientUserId], references: [id])
+  logs      NotificationLog[]
+
+  @@index([recipientUserId])
+  @@map("notifications")
+}
+
+enum DeliveryStatus {
+  PENDING
+  SENT
+  FAILED
+}
+
+model NotificationLog {
+  id             String              @id @default(uuid())
+  notificationId String              @map("notification_id")
+  channel        NotificationChannel
+  status         DeliveryStatus      @default(PENDING)
+  attemptCount   Int                 @default(0) @map("attempt_count")
+  lastError      String?             @map("last_error")
+  sentAt         DateTime?           @map("sent_at")
+  createdAt      DateTime            @default(now()) @map("created_at")
+
+  notification Notification @relation(fields: [notificationId], references: [id], onDelete: Cascade)
+
+  @@map("notification_logs")
+}
+
+model LineGroup {
+  id          String  @id @default(uuid())
+  categoryId  String? @map("category_id")
+  lineGroupId String  @map("line_group_id")
+  name        String
+
+  category AssetCategory? @relation(fields: [categoryId], references: [id])
+
+  @@map("line_groups")
+}
+
+// ---------------------------------------------------------------------------
+// Files (Section 6 / generic attachment storage)
+// ---------------------------------------------------------------------------
+
+model FileAsset {
+  id           String   @id @default(uuid())
+  filename     String
+  mimeType     String   @map("mime_type")
+  sizeBytes    Int      @map("size_bytes")
+  storagePath  String   @map("storage_path")
+  uploadedById String?  @map("uploaded_by")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  uploadedBy User? @relation(fields: [uploadedById], references: [id])
+
+  repairAttachments RepairAttachment[]
+  vehicleDocuments  VehicleDocument[]
+  maintenanceItems  MaintenanceRecordItem[]
+
+  @@map("files")
+}
+
+// ---------------------------------------------------------------------------
+// Integration Event Foundation (Section 13.2 / 14 / 15)
+// ---------------------------------------------------------------------------
+
+enum IntegrationEventStatus {
+  PENDING
+  PROCESSED
+  FAILED
+}
+
+model IntegrationEvent {
+  id              String                 @id @default(uuid())
+  eventType       String                 @map("event_type") // asset.down, repair.completed, downtime.started, ...
+  payload         Json
+  externalEventId String?                @unique @map("external_event_id")
+  status          IntegrationEventStatus @default(PENDING)
+  attemptCount    Int                    @default(0) @map("attempt_count")
+  lastError       String?                @map("last_error")
+  processedAt     DateTime?              @map("processed_at")
+  createdAt       DateTime               @default(now()) @map("created_at")
+
+  @@map("integration_events")
+}
+
+model WebhookLog {
+  id             String   @id @default(uuid())
+  source         String
+  payload        Json
+  signatureValid Boolean  @map("signature_valid")
+  receivedAt     DateTime @default(now()) @map("received_at")
+
+  @@map("webhook_logs")
+}
+
+// ---------------------------------------------------------------------------
+// Number Generator (Section 5.1: kept separate from business logic so the
+// pattern -- e.g. REP-2026-000001 -- can change without touching services)
+// ---------------------------------------------------------------------------
+
+model NumberSequence {
+  key       String @id
+  lastValue Int    @default(0) @map("last_value")
+
+  @@map("number_sequences")
+}
+
+// ---------------------------------------------------------------------------
+// Audit Log (Section 17)
+// ---------------------------------------------------------------------------
+
+enum AuditAction {
+  CREATE
+  UPDATE
+  DELETE
+  STATUS_CHANGE
+  ASSIGN
+  COMPLETE
+  APPROVE
+}
+
+model AuditLog {
+  id         String      @id @default(uuid())
+  entityType String      @map("entity_type")
+  entityId   String      @map("entity_id")
+  action     AuditAction
+  userId     String?     @map("user_id")
+  oldValue   Json?       @map("old_value")
+  newValue   Json?       @map("new_value")
+  createdAt  DateTime    @default(now()) @map("created_at")
+
+  user User? @relation(fields: [userId], references: [id])
+
+  @@index([entityType, entityId])
+  @@map("audit_logs")
+}

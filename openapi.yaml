@@ -1,0 +1,212 @@
+openapi: 3.0.3
+info:
+  title: Maintenance Management API
+  version: "1.0"
+  description: >
+    Asset, Maintenance & Repair Management System API (V1). All endpoints
+    require the `mms_session` auth cookie obtained from POST /auth/login,
+    and every endpoint enforces its own permission check server-side
+    (see src/lib/permissions.ts for the permission catalogue).
+servers:
+  - url: /api/v1
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: mms_session
+  schemas:
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+            details:
+              nullable: true
+  responses:
+    Unauthorized:
+      description: Missing or invalid session
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Forbidden:
+      description: Session valid but missing the required permission
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+security:
+  - sessionCookie: []
+paths:
+  /auth/login:
+    post:
+      summary: Log in and receive a session cookie
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string }
+      responses:
+        "200": { description: Logged in }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /auth/logout:
+    post:
+      summary: Clear the session cookie
+      responses:
+        "200": { description: Logged out }
+  /auth/me:
+    get:
+      summary: Current session's user, roles, and permissions
+      responses:
+        "200": { description: OK }
+
+  /assets:
+    get:
+      summary: List assets in the caller's scope (spec 3, 4)
+      parameters:
+        - { name: page, in: query, schema: { type: integer } }
+        - { name: pageSize, in: query, schema: { type: integer } }
+        - { name: categoryId, in: query, schema: { type: string } }
+        - { name: assetStatus, in: query, schema: { type: string } }
+        - { name: operationalStatus, in: query, schema: { type: string } }
+        - { name: search, in: query, schema: { type: string } }
+      responses:
+        "200": { description: Paginated asset list }
+    post:
+      summary: Create an asset (requires asset.create); generates asset_code and qr_code
+      responses:
+        "201": { description: Created }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /assets/{id}:
+    get: { summary: Get one asset, responses: { "200": { description: OK } } }
+    patch: { summary: Update an asset (requires asset.edit), responses: { "200": { description: OK } } }
+    delete: { summary: Archive/decommission an asset (requires asset.archive), responses: { "200": { description: OK } } }
+  /assets/{id}/qr:
+    get:
+      summary: Render the asset's QR code as a PNG (spec 4.3 QR Workflow)
+      responses:
+        "200": { description: image/png }
+  /assets/{id}/cost-summary:
+    get:
+      summary: Purchase/Repair/Maintenance/Lifetime cost roll-up (spec 10)
+      responses:
+        "200": { description: OK }
+
+  /repairs:
+    get: { summary: List repair jobs (requires repair.view), responses: { "200": { description: OK } } }
+    post:
+      summary: Report a new repair (spec 4.3 Quick Repair Form; requires repair.create)
+      responses:
+        "201": { description: Created }
+  /repairs/{id}:
+    get: { summary: Get one repair job with timeline/attachments/parts, responses: { "200": { description: OK } } }
+    patch: { summary: Update technical fields and cost (requires repair.update), responses: { "200": { description: OK } } }
+  /repairs/{id}/status:
+    post:
+      summary: Transition repair status through the state machine (spec 5.2)
+      description: >
+        Permission required depends on the target status: repair.complete
+        for COMPLETED, repair.cancel for CANCELLED, repair.update otherwise.
+        Completing a repair enforces the asset category's Completion
+        Evidence rule (spec 6.1) before the transition is allowed.
+      responses:
+        "200": { description: OK }
+        "409": { description: Invalid state transition }
+  /repairs/{id}/assign:
+    post: { summary: Assign a technician/team (requires repair.assign), responses: { "200": { description: OK } } }
+  /repairs/{id}/attachments:
+    post:
+      summary: Upload structured evidence (multipart/form-data, spec 6)
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file: { type: string, format: binary }
+                attachmentType:
+                  type: string
+                  enum: [PROBLEM, INSPECTION, DAMAGED_PART, REPAIR_PROCESS, REPLACED_PART, TEST_RESULT, COMPLETION, OTHER]
+      responses:
+        "201": { description: Created }
+  /repairs/{id}/parts:
+    post: { summary: Record a part used on this repair (decrements stock), responses: { "201": { description: Created } } }
+
+  /maintenance/plans:
+    get: { summary: List active maintenance plans (requires maintenance.view), responses: { "200": { description: OK } } }
+    post: { summary: Create a PM plan (requires maintenance.create; spec 7.1), responses: { "201": { description: Created } } }
+  /maintenance/plans/{id}/complete:
+    post:
+      summary: Record a PM completion with checklist (spec 7.2); recomputes next_due_at/next_meter_value
+      responses:
+        "201": { description: Created }
+  /maintenance/upcoming:
+    get:
+      summary: Upcoming PM dashboard buckets — Overdue/Due Today/Next 7/Next 30 Days (spec 7.4)
+      responses:
+        "200": { description: OK }
+  /meter-readings:
+    post: { summary: Record a mileage/hours/usage-counter reading (spec 7, 9), responses: { "201": { description: Created } } }
+
+  /vehicles:
+    get: { summary: List vehicle assets, responses: { "200": { description: OK } } }
+  /vehicles/{assetId}/detail:
+    put: { summary: Upsert vehicle-specific fields (requires vehicle.manage), responses: { "200": { description: OK } } }
+  /vehicles/{assetId}/documents:
+    get: { summary: List a vehicle's documents (spec 9.1 generic document model), responses: { "200": { description: OK } } }
+    post: { summary: Add a vehicle document with a renewal reminder schedule, responses: { "201": { description: Created } } }
+  /vehicles/dashboard:
+    get: { summary: This Month / Next 30 Days / Expired / Upcoming document groups (spec 9.3), responses: { "200": { description: OK } } }
+
+  /downtime:
+    get: { summary: List currently-open downtime records, responses: { "200": { description: OK } } }
+    post: { summary: Log manual downtime (requires downtime.manage; spec 8), responses: { "201": { description: Created } } }
+  /downtime/{id}/close:
+    post: { summary: Close an open manual downtime record, responses: { "200": { description: OK } } }
+  /downtime/asset/{assetId}:
+    get: { summary: Downtime history for one asset, responses: { "200": { description: OK } } }
+
+  /notifications:
+    get: { summary: Current user's in-app notifications, responses: { "200": { description: OK } } }
+  /notifications/{id}/read:
+    post: { summary: Mark one notification read, responses: { "200": { description: OK } } }
+
+  /parts:
+    get: { summary: List parts inventory, responses: { "200": { description: OK } } }
+    post: { summary: Add a part (requires parts.manage), responses: { "201": { description: Created } } }
+  /suppliers:
+    get: { summary: List suppliers/vendors, responses: { "200": { description: OK } } }
+    post: { summary: Add a supplier (requires parts.manage), responses: { "201": { description: Created } } }
+
+  /dashboard/management:
+    get:
+      summary: Role-based dashboard aggregate (spec 12.1) — Asset Status, Repair Alerts, Upcoming PM, Vehicle Alerts, Downtime, Cost
+      responses:
+        "200": { description: OK }
+
+  /users:
+    get: { summary: List users and their roles (requires user.manage), responses: { "200": { description: OK } } }
+    post: { summary: Create a user with role assignment, responses: { "201": { description: Created } } }
+  /roles:
+    get: { summary: List roles and their permission grants (requires user.manage), responses: { "200": { description: OK } } }
+
+  /integrations/events:
+    get:
+      summary: Read-only view of the integration event log (spec 13.2/15 foundation for WinFlow/Machine Gateway)
+      responses:
+        "200": { description: OK }
+
+  /files:
+    post: { summary: Generic file upload (used by vehicle documents / PM checklist photos), responses: { "201": { description: Created } } }
+  /files/{id}:
+    get: { summary: Fetch a stored file's bytes (any authenticated user), responses: { "200": { description: File bytes } } }
