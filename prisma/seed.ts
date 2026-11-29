@@ -29,6 +29,8 @@ const ASSET_CATEGORIES = [
   { code: "CAR", name: "Vehicle", prefix: "CAR", completionEvidenceRequired: false, requiredCompletionFields: [] },
   { code: "MCY", name: "Motorcycle", prefix: "MCY", completionEvidenceRequired: false, requiredCompletionFields: [] },
   { code: "EQP", name: "Other Equipment", prefix: "EQP", completionEvidenceRequired: false, requiredCompletionFields: [] },
+  // เครื่องมือช่าง — WinFlow ดึงไปใช้ในระบบเบิก-ยืม (ดู /api/v1/integrations/tools)
+  { code: "TOL", name: "เครื่องมือช่าง", prefix: "TOL", completionEvidenceRequired: false, requiredCompletionFields: [] },
 ];
 
 async function seedRbac() {
